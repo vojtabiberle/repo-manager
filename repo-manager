@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Ensure git-wt is on PATH (needed when invoked from systemd/subprocess)
+export PATH="$HOME/tools/git-wt:$HOME/.local/bin:$PATH"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/repo-manager"
+readonly CONFIG_FILE="$CONFIG_DIR/repos.json"
+readonly LOCK_FILE="$CONFIG_DIR/.lock"
+
+# --- helpers ---------------------------------------------------------------
+
+msg() { echo "$*" >&2; }
+err() { echo "error: $*" >&2; exit 1; }
+
+usage() {
+    cat >&2 <<'USAGE'
+repo-manager — manage git repositories
+
+Usage: repo-manager <command> [args...]
+
+Commands:
+  list                       List registered repos (TSV)
+  add <url> [name]           Clone and register a repo
+  remove <name>              Unregister a repo (keeps files)
+  update [name]              Fetch + pull --ff-only
+  status [name]              Detailed JSON status
+  scan                       Scan repos_dir for unregistered repos
+  wt-list <name>             List worktrees (TSV)
+  wt-add <name> <branch> [--from <source>]
+                             Create a worktree via git-wt
+  wt-rm <name> <branch>      Remove a worktree via git-wt
+USAGE
+    exit 2
+}
+
+# Read a field from config using jq
+cfg() { jq -r "$1" "$CONFIG_FILE"; }
+
+# Write config atomically under flock
+write_config() {
+    local tmp="$CONFIG_DIR/.repos.json.tmp"
+    (
+        flock -x 200
+        cat > "$tmp"
+        mv -f "$tmp" "$CONFIG_FILE"
+    ) 200>"$LOCK_FILE"
+}
+
+# Get repo path from config; exits on error if not found
+repo_path() {
+    local name="$1"
+    local p
+    p="$(cfg ".repos[\"$name\"].path // empty")"
+    [[ -n "$p" ]] || err "repo '$name' not registered"
+    echo "$p"
+}
+
+# --- list ------------------------------------------------------------------
+
+cmd_list() {
+    local names
+    names="$(cfg '.repos | keys[]')"
+    [[ -n "$names" ]] || return 0
+
+    while IFS= read -r name; do
+        local p
+        p="$(cfg ".repos[\"$name\"].path")"
+        local branch="?" clean="unknown"
+        if [[ -d "$p/.git" || -d "$p" ]]; then
+            branch="$(git -C "$p" symbolic-ref --short HEAD 2>/dev/null || echo "detached")"
+            if git -C "$p" diff --quiet HEAD 2>/dev/null && \
+               git -C "$p" diff --cached --quiet HEAD 2>/dev/null; then
+                clean="clean"
+            else
+                clean="dirty"
+            fi
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$name" "$p" "$branch" "$clean"
+    done <<< "$names"
+}
+
+# --- add -------------------------------------------------------------------
+
+cmd_add() {
+    [[ $# -ge 1 ]] || { msg "Usage: repo-manager add <url> [name]"; exit 2; }
+    local url="$1"
+    local name="${2:-}"
+
+    # Derive name from URL if not given
+    if [[ -z "$name" ]]; then
+        name="$(basename "$url" .git)"
+    fi
+
+    # Check if already registered
+    local existing
+    existing="$(cfg ".repos[\"$name\"].path // empty")"
+    [[ -z "$existing" ]] || err "repo '$name' already registered at $existing"
+
+    local repos_dir
+    repos_dir="$(cfg '.repos_dir')"
+    local dest="$repos_dir/$name"
+
+    if [[ -d "$dest" ]]; then
+        msg "directory $dest already exists, registering without clone"
+    else
+        msg "cloning $url into $dest ..."
+        git clone "$url" "$dest" >&2
+    fi
+
+    # Get the actual remote URL from the clone
+    local actual_url
+    actual_url="$(git -C "$dest" remote get-url origin 2>/dev/null || echo "$url")"
+
+    # Register in config
+    jq --arg name "$name" --arg path "$dest" --arg url "$actual_url" \
+        '.repos[$name] = {path: $path, url: $url}' \
+        "$CONFIG_FILE" | write_config
+
+    msg "registered $name"
+    echo "$dest"
+}
+
+# --- remove ----------------------------------------------------------------
+
+cmd_remove() {
+    [[ $# -ge 1 ]] || { msg "Usage: repo-manager remove <name>"; exit 2; }
+    local name="$1"
+
+    # Verify it exists
+    local existing
+    existing="$(cfg ".repos[\"$name\"].path // empty")"
+    [[ -n "$existing" ]] || err "repo '$name' not registered"
+
+    jq --arg name "$name" 'del(.repos[$name])' "$CONFIG_FILE" | write_config
+    msg "unregistered $name"
+}
+
+# --- update ----------------------------------------------------------------
+
+update_one() {
+    local name="$1"
+    local p
+    p="$(repo_path "$name")"
+
+    if ! git -C "$p" fetch --quiet 2>/dev/null; then
+        printf '%s\tfailed\n' "$name"
+        return
+    fi
+
+    local local_ref remote_ref
+    local_ref="$(git -C "$p" rev-parse HEAD 2>/dev/null || true)"
+    remote_ref="$(git -C "$p" rev-parse '@{upstream}' 2>/dev/null || true)"
+
+    if [[ -z "$remote_ref" || "$local_ref" == "$remote_ref" ]]; then
+        printf '%s\tup-to-date\n' "$name"
+        return
+    fi
+
+    if git -C "$p" pull --ff-only --quiet 2>/dev/null; then
+        printf '%s\tupdated\n' "$name"
+    else
+        printf '%s\tfailed\n' "$name"
+    fi
+}
+
+cmd_update() {
+    if [[ $# -ge 1 ]]; then
+        update_one "$1"
+    else
+        local names
+        names="$(cfg '.repos | keys[]')"
+        [[ -n "$names" ]] || return 0
+        while IFS= read -r name; do
+            update_one "$name"
+        done <<< "$names"
+    fi
+}
+
+# --- status ----------------------------------------------------------------
+
+status_one() {
+    local name="$1"
+    local p
+    p="$(cfg ".repos[\"$name\"].path")"
+    local url
+    url="$(cfg ".repos[\"$name\"].url")"
+
+    local branch dirty ahead behind last_commit last_commit_date
+
+    if [[ ! -d "$p" ]]; then
+        jq -n --arg name "$name" --arg url "$url" \
+            '{name:$name, branch:"unknown", dirty:false, ahead:0, behind:0, last_commit:"n/a", last_commit_date:"n/a", url:$url}'
+        return
+    fi
+
+    branch="$(git -C "$p" symbolic-ref --short HEAD 2>/dev/null || echo "detached")"
+
+    if git -C "$p" diff --quiet HEAD 2>/dev/null && \
+       git -C "$p" diff --cached --quiet HEAD 2>/dev/null; then
+        dirty=false
+    else
+        dirty=true
+    fi
+
+    ahead=0; behind=0
+    local counts
+    counts="$(git -C "$p" rev-list --left-right --count HEAD...@{upstream} 2>/dev/null || echo "0 0")"
+    ahead="$(echo "$counts" | awk '{print $1}')"
+    behind="$(echo "$counts" | awk '{print $2}')"
+
+    last_commit="$(git -C "$p" log -1 --format='%s' 2>/dev/null || echo "n/a")"
+    last_commit_date="$(git -C "$p" log -1 --format='%aI' 2>/dev/null || echo "n/a")"
+
+    jq -n \
+        --arg name "$name" \
+        --arg branch "$branch" \
+        --argjson dirty "$dirty" \
+        --argjson ahead "$ahead" \
+        --argjson behind "$behind" \
+        --arg last_commit "$last_commit" \
+        --arg last_commit_date "$last_commit_date" \
+        --arg url "$url" \
+        '{name:$name, branch:$branch, dirty:$dirty, ahead:$ahead, behind:$behind, last_commit:$last_commit, last_commit_date:$last_commit_date, url:$url}'
+}
+
+cmd_status() {
+    if [[ $# -ge 1 ]]; then
+        local name="$1"
+        # Verify exists
+        cfg ".repos[\"$name\"].path // empty" | grep -q . || err "repo '$name' not registered"
+        status_one "$name"
+    else
+        local names
+        names="$(cfg '.repos | keys[]')"
+        if [[ -z "$names" ]]; then
+            echo "[]"
+            return
+        fi
+        local first=true
+        echo "["
+        while IFS= read -r name; do
+            if $first; then
+                first=false
+            else
+                echo ","
+            fi
+            status_one "$name"
+        done <<< "$names"
+        echo "]"
+    fi
+}
+
+# --- scan ------------------------------------------------------------------
+
+cmd_scan() {
+    local repos_dir
+    repos_dir="$(cfg '.repos_dir')"
+    [[ -d "$repos_dir" ]] || err "repos_dir '$repos_dir' does not exist"
+
+    for dir in "$repos_dir"/*/; do
+        [[ -d "$dir" ]] || continue
+        # Must be a git repo
+        [[ -d "$dir/.git" ]] || continue
+
+        local name
+        name="$(basename "$dir")"
+
+        # Skip if already registered
+        local existing
+        existing="$(cfg ".repos[\"$name\"].path // empty")"
+        [[ -z "$existing" ]] || continue
+
+        # Get remote URL
+        local url
+        url="$(git -C "$dir" remote get-url origin 2>/dev/null || echo "")"
+
+        # Normalize path (remove trailing slash)
+        local norm_path="${dir%/}"
+
+        jq --arg name "$name" --arg path "$norm_path" --arg url "$url" \
+            '.repos[$name] = {path: $path, url: $url}' \
+            "$CONFIG_FILE" | write_config
+
+        msg "registered $name"
+        echo "$name"
+    done
+}
+
+# --- wt-list ---------------------------------------------------------------
+
+cmd_wt_list() {
+    [[ $# -ge 1 ]] || { msg "Usage: repo-manager wt-list <name>"; exit 2; }
+    local name="$1"
+    local p
+    p="$(repo_path "$name")"
+
+    git -C "$p" worktree list --porcelain | awk '
+        /^worktree / { path = substr($0, 10) }
+        /^branch /   { branch = substr($0, 8); sub("refs/heads/", "", branch); print path "\t" branch }
+        /^detached/  { print path "\t" "(detached)" }
+    '
+}
+
+# --- wt-add ----------------------------------------------------------------
+
+cmd_wt_add() {
+    local name="" branch="" source=""
+
+    [[ $# -ge 2 ]] || { msg "Usage: repo-manager wt-add <name> <branch> [--from <source>]"; exit 2; }
+    name="$1"; shift
+    branch="$1"; shift
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from) source="${2:-}"; shift 2 ;;
+            *) err "unknown option: $1" ;;
+        esac
+    done
+
+    local p
+    p="$(repo_path "$name")"
+
+    local cmd=(git-wt add --non-interactive "$branch")
+    [[ -z "$source" ]] || cmd+=("$source")
+
+    msg "creating worktree '$branch' in repo '$name'..."
+    local output
+    output="$(cd "$p" && "${cmd[@]}")"
+
+    # Last line of stdout is the worktree path
+    local wt_path
+    wt_path="$(echo "$output" | tail -n1)"
+    echo "$wt_path"
+}
+
+# --- wt-rm -----------------------------------------------------------------
+
+cmd_wt_rm() {
+    [[ $# -ge 2 ]] || { msg "Usage: repo-manager wt-rm <name> <branch>"; exit 2; }
+    local name="$1" branch="$2"
+    local p
+    p="$(repo_path "$name")"
+
+    msg "removing worktree '$branch' from repo '$name'..."
+    (cd "$p" && git-wt rm --non-interactive "$branch") >&2
+    msg "done"
+}
+
+# --- main ------------------------------------------------------------------
+
+[[ $# -ge 1 ]] || usage
+
+# Ensure config exists
+if [[ ! -f "$CONFIG_FILE" ]]; then
+    mkdir -p "$CONFIG_DIR"
+    echo '{"repos_dir":"'"$HOME/repos"'","repos":{}}' > "$CONFIG_FILE"
+fi
+
+cmd="$1"; shift
+case "$cmd" in
+    list)    cmd_list "$@" ;;
+    add)     cmd_add "$@" ;;
+    remove)  cmd_remove "$@" ;;
+    update)  cmd_update "$@" ;;
+    status)  cmd_status "$@" ;;
+    scan)    cmd_scan "$@" ;;
+    wt-list) cmd_wt_list "$@" ;;
+    wt-add)  cmd_wt_add "$@" ;;
+    wt-rm)   cmd_wt_rm "$@" ;;
+    help|--help|-h) usage ;;
+    *)       err "unknown command: $cmd" ;;
+esac
